@@ -16,6 +16,11 @@ if (!ENCRYPTION_KEY || Buffer.from(ENCRYPTION_KEY, 'hex').length !== 32) {
 
 const IV_LENGTH = 12;
 
+// בקרת גדלים לפרומפט (צד שרת — לא סומכים על הלקוח)
+const MAX_PROMPT_CTX_CHARS = 8000; // גג ביטחון להקשר המשתמש, לא קציצה שגרתית
+const PASS2_MODEL = 'gemini-3.5-flash-lite'; // התיקון הלשוני רץ תמיד על המודל הזול (500 בקשות ביום)
+
+
 function encrypt(text) {
     if (!text) return text;
     try {
@@ -49,21 +54,199 @@ function decrypt(text) {
 }
 
 const admin = require('firebase-admin');
-if (!admin.apps.length) {
+
+const ESC_N = String.fromCharCode(92) + 'n';   // הרצף escape-n כטקסט
+const REAL_NL = String.fromCharCode(10);       // ירידת שורה אמיתית
+
+// מפתח השירות מגיע כמשתנה סביבה ולכן קל שהוא יישבר בהדבקה (escape כפול,
+// עטיפת מחרוזת או BOM). מנסים את הצורות הסבירות ומדפיסים את הסיבה האמיתית ליומן.
+function parseServiceAccount(raw) {
+    const base = String(raw || '').split(String.fromCharCode(65279)).join('').trim();
+    if (!base) throw new Error('FIREBASE_JSON חסר במשתני הסביבה');
+
+    let parsed = JSON.parse(base);
+    if (typeof parsed === 'string') parsed = JSON.parse(parsed);   // ערך שעבר escape כפול
+    if (!parsed || typeof parsed !== 'object') throw new Error('המפתח אינו אובייקט JSON');
+    if (parsed.private_key) parsed.private_key = String(parsed.private_key).split(ESC_N).join(REAL_NL);
+    if (!parsed.private_key || !parsed.client_email) throw new Error('חסרים private_key/client_email במפתח השירות');
+    return parsed;
+}
+
+let firebaseAdminStatus = 'טרם אותחל';
+
+function initFirebaseAdmin() {
+    if (admin.apps.length) return true;
     try {
-        const serviceAccount = JSON.parse(process.env.FIREBASE_JSON);
+        const serviceAccount = parseServiceAccount(process.env.FIREBASE_JSON);
         admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
-    } catch (err) { console.error('❌ Firebase Admin error'); }
+        firebaseAdminStatus = 'ready';
+        console.log('✅ Firebase Admin מאותחל (project:', serviceAccount.project_id, ')');
+        return true;
+    } catch (err) {
+        firebaseAdminStatus = (err && err.message) || String(err);
+        console.error('❌ Firebase Admin init error:', (err && err.code) || '', firebaseAdminStatus);
+        return false;
+    }
+}
+
+initFirebaseAdmin();
+
+// פורמט זמן SRT אחיד (HH:MM:SS,mmm) — משותף לנרמול ולבנייה מטקסט חופשי
+const formatSrtTime = (ms) => {
+    const total = Math.max(0, Math.round(ms));
+    const h = Math.floor(total / 3600000);
+    const m = Math.floor((total % 3600000) / 60000);
+    const s = Math.floor((total % 60000) / 1000);
+    const mss = total % 1000;
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(mss).padStart(3, '0')}`;
+};
+
+// המודל מתעלם לפעמים מבקשת ה-SRT ומחזיר טקסט חופשי. במקום להחזיר טקסט בלי
+// זמנים (ואז האתר לא מצליח להציג אותו כתמלול), בונים ממנו כתוביות: משפטים
+// מקובצים לשורות קריאות, וזמנים לפי ~2.5 מילים בשנייה שנמתחים לאורך הקטע.
+function srtFromPlainText(text, durationSec) {
+    const flat = String(text || '').replace(/\r/g, '').replace(/[ \t]+/g, ' ').trim();
+    if (!flat) return '';
+
+    const pieces = (flat.match(/[^.!?…\n]+[.!?…]*/g) || [flat])
+        .map((s) => s.replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+    if (!pieces.length) return '';
+
+    const groups = [];
+    let buf = '';
+    for (const piece of pieces) {
+        if (buf && buf.length + piece.length + 1 > 140) { groups.push(buf); buf = piece; }
+        else buf = buf ? `${buf} ${piece}` : piece;
+    }
+    if (buf) groups.push(buf);
+
+    const WPS = 2.5;
+    const estimate = groups.map((g) => Math.max(1.5, g.split(/\s+/).length / WPS));
+    const totalEstimate = estimate.reduce((a, b) => a + b, 0);
+    const scale = Number(durationSec) > 0 ? Number(durationSec) / totalEstimate : 1;
+
+    let cursor = 0;
+    const out = groups.map((g, i) => {
+        const start = cursor;
+        cursor += estimate[i] * scale;
+        const end = Math.max(cursor, start + 0.5);
+        return `${i + 1}\n${formatSrtTime(start * 1000)} --> ${formatSrtTime(end * 1000)}\n${g}`;
+    });
+
+    return out.join('\n\n') + '\n';
+}
+
+// Gemini מחזיר SRT "מרושל": בלי שורה ריקה בין בלוקים, מספור שמתאפס,
+// חותמות בלי שעות (MM:SS,mmm) או עם שעה במקום דקה, ולפעמים זמנים שחורגים
+// מאורך הקטע. לכן לא מתקנים בטקסט אלא בונים את ה-SRT מחדש מפרסור סלחני:
+// כל בלוק ממוספר מחדש, בפורמט HH:MM:SS,mmm, מונוטוני וחסום לאורך הקטע.
+function normalizeSRT(srt, durationSec) {
+    if (typeof srt !== 'string') return srt;
+    const clean = srt.replace(/```[a-z]*/gi, '').replace(/```/g, '');
+
+    const parseTs = (raw) => {
+        const s = String(raw).trim().replace('.', ',').replace(/\s+/g, '');
+        // זמנים בלי מילי-שניות (00:01:23) הם SRT תקין ובעבר נזרקו בשקט
+        const m = s.match(/^(?:(\d{1,2}):)?(\d{1,2}):(\d{1,2})(?:[,.](\d{1,3}))?$/);
+        if (!m) return null;
+        const h = m[1] ? Number(m[1]) : 0;
+        return ((h * 3600 + Number(m[2]) * 60 + Number(m[3])) * 1000) + Number(((m[4] || '0') + '00').slice(0, 3));
+    };
+
+    const cues = [];
+    let cur = null;
+    const allLines = clean.split(/\r?\n/);
+    for (let li = 0; li < allLines.length; li++) {
+        const line = allLines[li].trim();
+        if (!line) continue;
+        const arrow = line.match(/^(\S+)\s*-->\s*(\S+)/);
+        if (arrow) {
+            const start = parseTs(arrow[1]);
+            const end = parseTs(arrow[2]);
+            if (start === null || end === null) continue;
+            if (cur) cues.push(cur);
+            cur = { start, end, text: [] };
+            continue;
+        }
+        // מספר סידורי של המודל — רק אם השורה הבאה היא שורת זמנים
+        if (/^\d{1,4}$/.test(line)) {
+            let next = '';
+            for (let j = li + 1; j < allLines.length; j++) {
+                if (allLines[j].trim()) { next = allLines[j].trim(); break; }
+            }
+            if (next.includes('-->')) continue;
+        }
+        if (cur) cur.text.push(line);
+    }
+    if (cur) cues.push(cur);
+
+    const fmt = formatSrtTime;
+
+    const limitMs = Number(durationSec) > 0 ? Math.round(Number(durationSec) * 1000) : null;
+    const out = [];
+    let prevEnd = 0;
+
+    for (const cue of cues) {
+        const text = cue.text.join(' ').replace(/\s+/g, ' ').trim();
+        if (!text) continue;
+
+        let start = Math.max(0, cue.start);
+        let end = Math.max(cue.end, cue.start);
+
+        // חסימה לאורך הקטע — המודל לפעמים "ממשיך" את ציר הזמן של כל ההרצאה,
+        // ובלוק שמתחיל אחרי סוף הקטע הוא המשך מדומה ולכן נזרק.
+        if (limitMs !== null && start >= limitMs - 300) continue;
+        if (limitMs !== null) end = Math.min(end, limitMs);
+
+        // מונוטוניות: אין חפיפה ואין חזרה אחורה
+        if (start < prevEnd) start = prevEnd;
+        if (end <= start) end = Math.min(start + 1000, limitMs !== null ? limitMs : start + 1000);
+        if (end <= start) continue; // נגמר הקטע — אין מקום לבלוק הזה
+
+        out.push(`${out.length + 1}\n${fmt(start)} --> ${fmt(end)}\n${text}`);
+        prevEnd = end;
+    }
+
+    // לא נמצאו בלוקים עם זמנים — כנראה טקסט חופשי. בונים ממנו SRT במקום
+    // להחזיר טקסט בלי זמנים, שלא ניתן להציג אותו כתמלול באתר.
+    if (out.length === 0) return srtFromPlainText(clean, durationSec) || clean.trim();
+    return out.join('\n\n') + '\n';
 }
 
 const verifyFirebaseToken = async (req, res, next) => {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: 'גישה נדחתה' });
+
+    // אם Firebase Admin לא עלה — מנסים שוב (בלי למות על כל בקשה) ומחזירים סיבה גלויה
+    if (admin.apps.length === 0 && !initFirebaseAdmin()) {
+        console.error('Auth rejected: Firebase Admin is not initialized —', firebaseAdminStatus);
+        return res.status(503).json({ error: 'שירות האימות אינו זמין כרגע', reason: 'admin/not-initialized' });
+    }
+
+    const token = authHeader.split('Bearer ')[1];
     try {
-        const decodedToken = await admin.auth().verifyIdToken(authHeader.split('Bearer ')[1], true);
-        req.userIdentifier = decodedToken.email || decodedToken.uid; 
+        let decodedToken;
+        try {
+            decodedToken = await admin.auth().verifyIdToken(token, true);
+        } catch (checkErr) {
+            const checkCode = (checkErr && checkErr.code) || '';
+            // כשל בבדיקת "הטוקן בוטל" (קריאת רשת/הרשאות של חשבון השירות) אינו אומר
+            // שהטוקן עצמו פסול — מאמתים שוב בלי בדיקת הביטול ומדפיסים את הסיבה.
+            if (['auth/internal-error', 'auth/network-request-failed', 'app/invalid-credential', 'auth/insufficient-permission'].includes(checkCode)) {
+                console.warn('verifyIdToken(checkRevoked) failed, retrying without revocation check:', checkCode, checkErr.message);
+                decodedToken = await admin.auth().verifyIdToken(token);
+            } else {
+                throw checkErr;
+            }
+        }
+        req.userIdentifier = decodedToken.email || decodedToken.uid;
         next();
-    } catch (error) { return res.status(403).json({ error: 'טוקן לא חוקי או פג תוקף' }); }
+    } catch (error) {
+        const code = (error && error.code) || '';
+        console.warn('Token verification failed:', code || '-', (error && error.message) || error);
+        return res.status(403).json({ error: 'טוקן לא חוקי או פג תוקף', reason: code || 'unknown' });
+    }
 };
 
 const app = express();
@@ -107,11 +290,13 @@ const rateLimiter = (req, res, next) => {
     next();
 };
 
+// ניקוי תקיעות: חייב להיות גבוה מזמן העיבוד המקסימלי (55 דקות), אחרת
+// משימה ארוכה הייתה מסומנת כשגיאה בזמן שהיא עדיין עובדת.
 setInterval(async () => {
-    const thirtyMinsAgo = new Date(Date.now() - 30 * 60 * 1000);
+    const ninetyMinsAgo = new Date(Date.now() - 90 * 60 * 1000);
     try {
         await Job.updateMany(
-            { status: 'processing', createdAt: { $lt: thirtyMinsAgo } },
+            { status: 'processing', createdAt: { $lt: ninetyMinsAgo } },
             { $set: { status: 'error', error: 'המשימה הופסקה (Server Timeout)' } }
         );
     } catch (e) {}
@@ -150,7 +335,11 @@ app.get('/api/get-user-key', verifyFirebaseToken, async (req, res) => {
 
 app.post('/api/transcribe', verifyFirebaseToken, rateLimiter, async (req, res) => {
     try {
-        const { fileUri, mimeType, modelName, promptCtx, apiKey: clientApiKey } = req.body;
+        const { fileUri, mimeType, modelName, promptCtx, glossaryCtx, durationSec, apiKey: clientApiKey } = req.body;
+        // הלקוח שולח את ההקשר המלא ב-glossaryCtx (ללא תקרת 450), ואת promptCtx הקצר
+        // לתאימות לאחור. מעדיפים את המלא.
+        const contextPayload = (typeof glossaryCtx === 'string' && glossaryCtx.trim()) ? glossaryCtx
+                            : (typeof promptCtx === 'string' ? promptCtx : '');
         if (!fileUri) return res.status(400).json({ error: 'חסר URI' });
 
         let apiKey = clientApiKey;
@@ -168,14 +357,20 @@ app.post('/api/transcribe', verifyFirebaseToken, rateLimiter, async (req, res) =
             }
         } catch (e) { return res.status(400).json({ error: 'URI לא חוקי' }); }
 
-        const allowedMimeTypes = ['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/m4a', 'audio/ogg', 'video/mp4', 'audio/webm'];
+        // הטלפון שולח m4a כ-audio/x-m4a או audio/mp4, ודפדפנים שונים שולחים
+        // וריאציות נוספות. סירוב כאן הפיל קובץ שעה שלם בלי סיבה מובנת.
+        const allowedMimeTypes = [
+            'audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/wave',
+            'audio/mp4', 'audio/m4a', 'audio/x-m4a', 'audio/aac', 'audio/aacp',
+            'audio/ogg', 'audio/opus', 'audio/flac', 'audio/x-flac', 'audio/aiff', 'audio/x-aiff',
+            'audio/webm', 'video/webm', 'video/mp4', 'video/quicktime', 'video/3gpp'
+        ];
         if (mimeType && !allowedMimeTypes.includes(mimeType.toLowerCase())) {
             return res.status(400).json({ error: 'סוג קובץ לא נתמך' });
         }
 
-        const safeModelName = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'].includes(modelName)
-            ? modelName
-            : 'gemini-2.5-flash';
+        const allowedModels = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.6-flash'];
+        const safeModelName = allowedModels.includes(modelName) ? modelName : 'gemini-3.5-flash-lite';
 
         const jobId = uuidv4();
         await Job.create({ jobId, userIdentifier: req.userIdentifier, status: 'processing' });
@@ -183,7 +378,8 @@ app.post('/api/transcribe', verifyFirebaseToken, rateLimiter, async (req, res) =
 
         (async () => {
             const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 20 * 60 * 1000);
+            // קובץ של שעה שנשלח כמקשה אחת (m4a/webm) צריך יותר מ-20 דקות עיבוד
+            const timeoutId = setTimeout(() => controller.abort(), 55 * 60 * 1000);
 
             try {
                 // ==========================================
@@ -255,29 +451,36 @@ app.post('/api/transcribe', verifyFirebaseToken, rateLimiter, async (req, res) =
 אם יש שקט מוחלט או רעש ללא דיבור - אל תמציא מילים! בשום אופן אל תחזור על אותה אות או מילה פעמים רבות ברצף (לדוגמה: "ח ח ח ח"). אם אינך שומע דיבור ברור, החזר בלוק אחד עם הכיתוב [שקט] או [לא ברור] והמתן להמשך.`;
                 const requestParts = [{ fileData: { mimeType: mimeType || 'audio/mpeg', fileUri } }];
                 
-                if (promptCtx && promptCtx.length < 500) {
-                    const cleanCtx = promptCtx.replace(/[\u0000-\u001F"']/g, ''); 
-requestParts.push({ text: '[מושגים לעיון בלבד: <<' + cleanCtx + '>>]' });                }
+                // בעבר הקשר של 500+ תווים נזרק בשקט, ולכן רוב רשימת השמות
+                // שהמשתמש הזין לא הגיעה למודל. מעבירים את כל ההקשר; 8000 תווים
+                // הם רק גג ביטחון מפני בקשה חריגה.
+                if (contextPayload.trim()) {
+                    const cleanCtx = contextPayload.replace(/[\u0000-\u001F"']/g, '').slice(0, MAX_PROMPT_CTX_CHARS); 
+                    requestParts.push({ text: '[מושגים לעיון בלבד: <<' + cleanCtx + '>>]' });
+                }
 
                 let response;
                 let fetchError;
                 let googleErrorDetails = "Unknown error";
+                // Gemini 3.8/3.6 מחזירים לעיתים 503 "עומס" — עוברים אוטומטית למודל הזמין
+                let activeModel = safeModelName;
 
                 for (let attempt = 1; attempt <= 3; attempt++) {
                     try {
-                        response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${safeModelName}:generateContent?key=${apiKey}`, {
+                        response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${activeModel}:generateContent?key=${apiKey}`, {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
                             signal: controller.signal,
                             body: JSON.stringify({
                                 systemInstruction: { parts: [{ text: systemInstructionText }] },
                                 contents: [{ parts: requestParts }],
-                               generationConfig: {
-                maxOutputTokens: 65536,
-                temperature: 0.1, // הצלנו טיפה כדי לשחרר את התקיעות
-                topP: 0.05,
-                topK: 10
-            }
+                                generationConfig: {
+                                    maxOutputTokens: 65536,
+                                    temperature: 0.1, // העלינו טיפה כדי לשחרר את התקיעות
+                                    topP: 0.05,
+                                    topK: 10
+                                    // frequencyPenalty הוסר: המודלים החדשים (Gemini 3.x) מחזירים 400 "Penalty is not enabled for this model"
+                                }
                             })
                         });
                         if (response.ok) break;
@@ -285,12 +488,27 @@ requestParts.push({ text: '[מושגים לעיון בלבד: <<' + cleanCtx + '
                         googleErrorDetails = await response.text();
                         console.error(`[Attempt ${attempt}] Google API Error (Pass 1):`, googleErrorDetails);
 
+                        if (response.status === 429 && activeModel !== 'gemini-3.5-flash-lite') {
+                            // מודלי האיכות מוגבלים ל-20 בקשות ביום בשכבה החינמית — לא מפילים את
+                            // התמלול, עוברים למודל בעל המכסה הגדולה (500) וממשיכים.
+                            console.warn(`[Pass 1] ${activeModel} quota exhausted → retry with gemini-3.5-flash-lite`);
+                            activeModel = 'gemini-3.5-flash-lite';
+                            fetchError = new Error('Model quota exhausted - switching');
+                            continue;
+                        }
                         if (response.status === 429) throw new Error('QUOTA_EXHAUSTED');
+                        if (response.status === 503 && activeModel !== 'gemini-3.5-flash-lite') {
+                            console.warn(`[Pass 1] ${activeModel} overloaded → retry with gemini-3.5-flash-lite`);
+                            activeModel = 'gemini-3.5-flash-lite';
+                            fetchError = new Error('Model overloaded - switching');
+                            continue;
+                        }
 if (![500, 502, 503, 504].includes(response.status)) throw new Error('Bad Request / Unauthorized');
                         fetchError = new Error(`Attempt ${attempt} failed`);
                     } catch (e) { fetchError = e; }
                     if (attempt < 3 && fetchError && fetchError.message !== 'Bad Request / Unauthorized' && fetchError.name !== 'AbortError') {
-                        await new Promise(r => setTimeout(r, 2000 * attempt));
+                        // 503 של גוגל יכול להימדד דקות — מחכים יותר בין נסיונות
+                        await new Promise(r => setTimeout(r, Math.min(45000, 5000 * Math.pow(3, attempt - 1))));
                     }
                 }
 
@@ -302,6 +520,9 @@ if (![500, 502, 503, 504].includes(response.status)) throw new Error('Bad Reques
 
                 const data = await response.json();
                 const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+                const finishReason = data?.candidates?.[0]?.finishReason;
+                // MAX_TOKENS = המודל נקטע באמצע; שווה לדעת את זה בלוגים כשיוצא SRT חסר
+                if (finishReason && finishReason !== 'STOP') console.warn(`[Pass 1] finishReason=${finishReason} (in=${data?.usageMetadata?.promptTokenCount} out=${data?.usageMetadata?.candidatesTokenCount})`);
                 console.log("=== RAW SRT FROM GEMINI ===\n", rawText?.substring(0, 500));
                 if (!rawText) { 
                     clearTimeout(timeoutId);
@@ -339,8 +560,10 @@ if (![500, 502, 503, 504].includes(response.status)) throw new Error('Bad Reques
 4. החזר אך ורק טקסט גולמי בתקן SRT. ללא Markdown (כמו '''srt) וללא הקדמות.
 `;
                 try {
-                    // סעיף 17: שימוש במודל שהמשתמש בחר גם לשלב התיקון הלשוני
-                    const pass2Response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${safeModelName}:generateContent?key=${apiKey}`, {
+                    // שלב התיקון הלשוני קורא טקסט בלבד (בלי אודיו), ולכן הוא רץ תמיד
+                    // על המודל הזול בעל המכסה הגדולה. כך בחירת מודל "איכות" (20 בקשות
+                    // ביום) לא נשרפת כפול, והמכסה מספיקה לשיעור ארוך כפול מאורך.
+                    const pass2Response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${PASS2_MODEL}:generateContent?key=${apiKey}`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         signal: controller.signal,
@@ -369,6 +592,7 @@ if (![500, 502, 503, 504].includes(response.status)) throw new Error('Bad Reques
                 }
 
                 clearTimeout(timeoutId);
+                finalSrt = normalizeSRT(finalSrt, durationSec);
                 await Job.findOneAndUpdate({ jobId }, { status: 'completed', result: { text: finalSrt } });
                 
                 // סעיף 16: מחיקת הקובץ משרתי גוגל בסיום כדי לא לסתום למשתמש את המכסה (20GB)
@@ -407,9 +631,9 @@ if (!apiKey) return res.status(400).json({ error: 'חסר מפתח API' });
         
         const { modelName, historyForApi, contextSubs, msgPrompt } = req.body;
 
-        const safeModel = ['gemini-2.5-flash', 'gemini-2.0-flash'].includes(modelName)
+        const safeModel = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.6-flash'].includes(modelName)
             ? modelName
-            : 'gemini-2.5-flash';
+            : 'gemini-3.5-flash-lite';
 
         const trimmedSubs = (contextSubs || []).slice(0, 150);
         
@@ -449,7 +673,11 @@ if (!apiKey) return res.status(400).json({ error: 'חסר מפתח API' });
     } catch (e) { res.status(500).json({ error: 'שגיאת שרת' }); }
 });
 
-app.get('/api/wakeup', (req, res) => res.json({ status: 'awake' }));
+app.get('/api/wakeup', (req, res) => res.json({
+    status: 'awake',
+    auth: admin.apps.length ? 'ready' : 'down',
+    authDetail: admin.apps.length ? undefined : firebaseAdminStatus
+}));
 
 process.on('SIGTERM', async () => {
     await mongoose.connection.close();
