@@ -521,8 +521,12 @@ if (![500, 502, 503, 504].includes(response.status)) throw new Error('Bad Reques
                 const data = await response.json();
                 const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
                 const finishReason = data?.candidates?.[0]?.finishReason;
-                // MAX_TOKENS = המודל נקטע באמצע; שווה לדעת את זה בלוגים כשיוצא SRT חסר
-                if (finishReason && finishReason !== 'STOP') console.warn(`[Pass 1] finishReason=${finishReason} (in=${data?.usageMetadata?.promptTokenCount} out=${data?.usageMetadata?.candidatesTokenCount})`);
+                const outputTokens = data?.usageMetadata?.candidatesTokenCount || 0;
+                // MAX_TOKENS = המודל נקטע באמצע (תשובה חלקית), וזה חייב להיות מסומן.
+                // אסור להחזיר תמלול חתוך כאילו הוא שלם: האתר מציג אותו כ"תמלול חלקי".
+                const pass1Truncated = finishReason === 'MAX_TOKENS' || outputTokens >= 65536;
+                if (finishReason && finishReason !== 'STOP') console.warn(`[Pass 1] finishReason=${finishReason} (in=${data?.usageMetadata?.promptTokenCount} out=${outputTokens})`);
+                if (pass1Truncated) console.error(`[Pass 1] TRUNCATED response — out=${outputTokens} tokens; job will be marked partial`);
                 console.log("=== RAW SRT FROM GEMINI ===\n", rawText?.substring(0, 500));
                 if (!rawText) { 
                     clearTimeout(timeoutId);
@@ -581,7 +585,10 @@ if (![500, 502, 503, 504].includes(response.status)) throw new Error('Bad Reques
                         const pass2Data = await pass2Response.json();
                         const editedText = pass2Data?.candidates?.[0]?.content?.parts?.[0]?.text;
                         
-                        if (editedText && editedText.includes('-->')) {
+                        // עריכה שנקטעה באמצע הייתה מוחקת את סוף התמלול בלי שום סימן
+                        const pass2Truncated = pass2Data?.candidates?.[0]?.finishReason === 'MAX_TOKENS';
+                        if (pass2Truncated) console.error('[Pass 2] response TRUNCATED — keeping Pass 1 text');
+                        if (editedText && editedText.includes('-->') && !pass2Truncated) {
                             finalSrt = editedText; 
                         }
                     } else {
@@ -593,7 +600,12 @@ if (![500, 502, 503, 504].includes(response.status)) throw new Error('Bad Reques
 
                 clearTimeout(timeoutId);
                 finalSrt = normalizeSRT(finalSrt, durationSec);
-                await Job.findOneAndUpdate({ jobId }, { status: 'completed', result: { text: finalSrt } });
+                const jobResult = { text: finalSrt };
+                if (pass1Truncated) {
+                    jobResult.truncated = true;
+                    jobResult.warning = 'גוגל החזירה תשובה חתוכה באמצע — התמלול חלקי';
+                }
+                await Job.findOneAndUpdate({ jobId }, { status: 'completed', result: jobResult });
                 
                 // סעיף 16: מחיקת הקובץ משרתי גוגל בסיום כדי לא לסתום למשתמש את המכסה (20GB)
                 const fileIdMatch = fileUri.match(/files\/[a-zA-Z0-9_-]+/);
