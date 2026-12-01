@@ -137,6 +137,34 @@ function srtFromPlainText(text, durationSec) {
     return out.join('\n\n') + '\n';
 }
 
+// שלב 2 (עריכה לשונית) אמור לתקן מילים בודדות בלבד. מודל שמשכתב יותר מזה
+// "מזייף" את השיעור: מכניס ניסוחים ומילים שלא נאמרו. לכן משווים את הפלט
+// לתמלול המקורי, ואם העריכה שינתה יותר מ־10% מהמילים — זורקים אותה.
+function editIsFaithful(original, edited) {
+    const words = (text) => String(text || '')
+        .replace(/\d{1,2}:\d{2}:\d{2}[,.]+\d{0,3}/g, ' ')
+        .replace(/-->/g, ' ')
+        .replace(/^\s*\d{1,4}\s*$/gm, ' ') // מספרי בלוקים הם פורמט, לא תוכן
+        .split(/\s+/)
+        .filter(Boolean);
+
+    const before = words(original);
+    const after = words(edited);
+    if (!before.length || !after.length) return false;
+
+    const counts = (list) => list.reduce((map, w) => {
+        map[w] = (map[w] || 0) + 1;
+        return map;
+    }, {});
+    const cb = counts(after);
+    let shared = 0;
+    for (const [word, n] of Object.entries(counts(before))) shared += Math.min(n, cb[word] || 0);
+
+    const overlap = shared / Math.max(before.length, after.length);
+    const lengthRatio = after.length / before.length;
+    return overlap >= 0.9 && lengthRatio >= 0.85 && lengthRatio <= 1.15;
+}
+
 // Gemini מחזיר SRT "מרושל": בלי שורה ריקה בין בלוקים, מספור שמתאפס,
 // חותמות בלי שעות (MM:SS,mmm) או עם שעה במקום דקה, ולפעמים זמנים שחורגים
 // מאורך הקטע. לכן לא מתקנים בטקסט אלא בונים את ה-SRT מחדש מפרסור סלחני:
@@ -588,8 +616,10 @@ if (![500, 502, 503, 504].includes(response.status)) throw new Error('Bad Reques
                         // עריכה שנקטעה באמצע הייתה מוחקת את סוף התמלול בלי שום סימן
                         const pass2Truncated = pass2Data?.candidates?.[0]?.finishReason === 'MAX_TOKENS';
                         if (pass2Truncated) console.error('[Pass 2] response TRUNCATED — keeping Pass 1 text');
-                        if (editedText && editedText.includes('-->') && !pass2Truncated) {
+                        if (editedText && editedText.includes('-->') && !pass2Truncated && editIsFaithful(rawText, editedText)) {
                             finalSrt = editedText; 
+                        } else if (editedText && !pass2Truncated) {
+                            console.warn('[Pass 2] edit rejected: it changed too much text — keeping Pass 1 transcription');
                         }
                     } else {
                         console.error('Pass 2 failed, using Pass 1 result');
